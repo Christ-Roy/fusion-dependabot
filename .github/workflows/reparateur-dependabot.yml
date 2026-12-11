@@ -398,7 +398,7 @@ jobs:
           { echo "### Réparateur IA : réparation poussée, CI relancée"; echo; echo "Commit $(git rev-parse --short HEAD) poussé sur \`$BRANCHE\`, CI \`$CI\` relancée (workflow_dispatch)."; echo "La fusion automatique jugera le verdict vert (majeure seulement si hors base de données)."; echo; echo '<details><summary>Rapport du réparateur</summary>'; echo; head -c 3000 "$rapport"; echo; echo '</details>'; } > "$GITHUB_WORKSPACE/.reparateur-commentaire.md"
           gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
 
-      - name: Fusion, après la CI relancée verte (workflow_dispatch, GITHUB_TOKEN : seul déclencheur accepté depuis un jeton)
+      - name: Fusion, après la CI relancée verte (workflow_dispatch, GITHUB_TOKEN, seul déclencheur accepté depuis un jeton)
         if: steps.diff.outputs.pousse == '1'
         env:
           PR: ${{ steps.garde.outputs.pr }}
