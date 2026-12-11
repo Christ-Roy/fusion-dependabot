@@ -65,7 +65,16 @@ jobs:
                  -q ".[] | select(.author.login==\"app/dependabot\" or .author.login==\"dependabot[bot]\") | select(.headRefOid==\"$SHA_PR\") | .number")
           [ -n "$pr" ] || { echo "Pas de PR Dependabot ouverte sur $BRANCHE_PR à $SHA_PR (déjà fusionnée, poussée depuis, ou pas Dependabot) : rien à faire."; exit 0; }
 
-          msg=$(gh api "repos/$DEPOT/commits/$SHA_PR" -q .commit.message)
+          # Métadonnées : dans le DERNIER commit écrit par dependabot[bot] sur la PR, pas dans la tête (un humain ou un
+          # agent peut avoir poussé après : constat e-commerce-template PR 2, « types : AUCUN »).
+          dep_sha=$(gh api --paginate "repos/$DEPOT/pulls/$pr/commits?per_page=100" -q '[.[] | select(.author.login=="dependabot[bot]")] | last | .sha')
+          if [ -z "$dep_sha" ] || [ "$dep_sha" = "null" ]; then dep_sha="$SHA_PR"; fi
+          # Garde-fou : depuis ce commit, seuls les fichiers de verrouillage et de manifeste peuvent avoir changé.
+          autres=$(gh api "repos/$DEPOT/compare/$dep_sha...$SHA_PR" -q '.files[].filename' | grep -vE '(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$' || true)
+          if [ -n "$autres" ]; then
+            echo "::notice::PR #$pr : depuis le commit Dependabot ${dep_sha:0:8}, des fichiers autres que lock/manifeste ont changé ($(echo $autres | tr '\n' ' ')). PR laissée."; exit 0
+          fi
+          msg=$(gh api "repos/$DEPOT/commits/$dep_sha" -q .commit.message)
           types=$(printf '%s\n' "$msg" | sed -n 's/^ *update-type: *//p' | sort -u)
           # 09/12/2026 : Dependabot n'écrit plus `update-type` dans le commit (seulement dependency-version). Repli : le type
           # se calcule depuis les « from A to B » du titre, du commit et du corps de la PR, pour CHAQUE dépendance du bloc.
