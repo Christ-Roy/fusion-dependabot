@@ -396,11 +396,21 @@ jobs:
             echo "pousse=1" >> "$GITHUB_OUTPUT"
           else
             cat "$RUNNER_TEMP/dispatch.err"
-            { echo "### Réparateur IA : en attente, recréation Dependabot demandée"; echo;
-              echo "Le correctif est poussé (commit $(git rev-parse --short HEAD)), mais la CI n'a pas pu être relancée sur cette branche : son fichier de CI est ancien et n'accepte pas le déclenchement manuel (workflow_dispatch). Sans CI verte, la fusion ne part pas."; echo;
-              echo "@dependabot recreate"; echo;
-              echo "Raison : la branche a été modifiée par le réparateur, donc Dependabot ne peut plus la rebaser (il refuse : edited by someone other than Dependabot). Recréation depuis la base à jour, qui reprend le fichier de CI avec workflow_dispatch. Une fois la branche recréée, la CI se lance d'elle-même, puis la fusion."; } > "$GITHUB_WORKSPACE/.reparateur-attente.md"
-            gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-attente.md" || true
+            # Anti-boucle : UNE seule demande de recréation par PR, marquée par l'étiquette recreate-demande.
+            if gh pr view "$PR" -R "$DEPOT" --json labels -q '.labels[].name' | grep -qx 'recreate-demande'; then
+              { echo "### Réparateur IA : arrêt, recréation déjà demandée une fois"; echo;
+                echo "La CI n'a pas pu être relancée (branche sans workflow_dispatch), et une recréation a déjà été demandée sur cette PR. Pas de seconde demande (anti-boucle). Intervention humaine requise."; } > "$GITHUB_WORKSPACE/.reparateur-attente.md"
+              gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-attente.md" || true
+              echo "::warning::Anti-boucle : recréation déjà demandée, arrêt."
+            else
+              gh label create recreate-demande -R "$DEPOT" --color D93F0B --description "Recréation Dependabot déjà demandée (une fois)" 2>/dev/null || true
+              gh pr edit "$PR" -R "$DEPOT" --add-label recreate-demande
+              { echo "### Réparateur IA : en attente, recréation Dependabot demandée"; echo;
+                echo "Le correctif est poussé (commit $(git rev-parse --short HEAD)), mais la CI n'a pas pu être relancée : la branche a un fichier de CI ancien (sans workflow_dispatch), et Dependabot ne peut pas la rebaser car elle a été éditée."; echo;
+                echo "@dependabot recreate"; echo;
+                echo "Raison : recréation depuis la base à jour (fichier de CI avec workflow_dispatch). La CI se lancera seule, le réparateur reprendra si elle est rouge, puis la fusion. Une seule demande par PR (étiquette recreate-demande)."; } > "$GITHUB_WORKSPACE/.reparateur-attente.md"
+              gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-attente.md" || true
+            fi
             echo "::notice::En attente : CI non relancée (branche sans workflow_dispatch), recréation Dependabot demandée. Pas un échec du réparateur."
           fi
           { echo "### Réparateur IA : réparation poussée, CI relancée"; echo; echo "Commit $(git rev-parse --short HEAD) poussé sur \`$BRANCHE\`, CI \`$CI\` relancée (workflow_dispatch)."; echo "La fusion automatique jugera le verdict vert (majeure seulement si hors base de données)."; echo; echo '<details><summary>Rapport du réparateur</summary>'; echo; head -c 3000 "$rapport"; echo; echo '</details>'; } > "$GITHUB_WORKSPACE/.reparateur-commentaire.md"
