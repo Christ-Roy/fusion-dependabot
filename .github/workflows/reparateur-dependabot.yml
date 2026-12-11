@@ -1,0 +1,280 @@
+# =============================================================================
+# Réparateur IA des PR Dependabot dont la CI est ROUGE (workflow réutilisable).
+#
+# Déclenché par le dépôt appelant sur `workflow_run` CI en échec, branche dependabot/*, PR du dépôt (pas un fork).
+# 1. Garde-fous : PR Dependabot ouverte au SHA rouge, même dépôt, SHA de la branche = SHA testé.
+# 2. Outillage de runner (pip, node, navigateur absents) : DIAGNOSTIC déterministe, sans IA, commenté sur la PR.
+# 3. Sinon : Claude Code (CLI épinglé, modèle Sonnet) lit le journal d'échec, corrige le code ou la configuration,
+#    sans jamais affaiblir un test. Garde-fous sur le diff (pas de .skip, pas de suppression de test, pas de .github).
+# 4. Commit par chemins, push sur la branche de la PR, étiquette reparee-ia, CI relancée (workflow_dispatch).
+#    La fusion automatique juge ensuite (fusion-dependances.yml, qui accepte la dispatch et les majeures réparées).
+# 5. Plafond : par exécution (--max-budget-usd, --max-turns, timeout) et par dépôt et par mois (artefacts
+#    `reparateur-cout-AAAAMM-...` dont le nom porte le coût en micro-dollars). Pas un plafond GLOBAL : voir la fiche.
+#
+# Secret : ANTHROPIC_API_KEY, fourni par l'appelant, exposé UNIQUEMENT à l'étape Claude (jamais à l'installation).
+# Permissions : au plus juste (contents, pull-requests, actions, checks en écriture ou lecture).
+# =============================================================================
+name: reparateur-dependabot
+
+on:
+  workflow_call:
+    inputs:
+      ci_workflow:
+        description: "Fichier de la CI du dépôt, relancée après réparation (ex. ci.yml)"
+        type: string
+        default: ci.yml
+      runs_on:
+        description: "Runners, en JSON"
+        type: string
+        default: '["self-hosted", "veridian-jit"]'
+      node_version:
+        description: "Version de Node pour installer les dépendances et lancer les tests"
+        type: string
+        default: "22"
+      modele:
+        description: "Alias de modèle Claude Code"
+        type: string
+        default: sonnet
+      max_tours:
+        description: "Tours maximum par exécution"
+        type: number
+        default: 25
+      budget_par_run_usd:
+        description: "Plafond de dépense par exécution, en dollars"
+        type: string
+        default: "2"
+      plafond_mois_depot_usd:
+        description: "Plafond mensuel par dépôt, en dollars (estimation de la facture à 1 $ ~ 1 €)"
+        type: string
+        default: "150"
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+
+jobs:
+  reparer:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+    concurrency:
+      group: reparateur-${{ github.repository }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEPOT: ${{ github.repository }}
+      BRANCHE: ${{ github.event.workflow_run.head_branch }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      CI: ${{ inputs.ci_workflow }}
+    steps:
+      - name: Garde-fous (même dépôt, branche dependabot/*, PR ouverte au SHA rouge)
+        id: garde
+        env:
+          REPO_HEAD: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          [ "$REPO_HEAD" = "$DEPOT" ] || { echo "Fork ou dépôt externe : le réparateur ne tourne jamais dessus."; echo "ok=0" >> "$GITHUB_OUTPUT"; exit 0; }
+          case "$BRANCHE" in dependabot/*) ;; *) echo "Branche « $BRANCHE » : pas Dependabot."; echo "ok=0" >> "$GITHUB_OUTPUT"; exit 0;; esac
+          pr=$(gh pr list -R "$DEPOT" --head "$BRANCHE" --state open --json number,author,headRefOid \
+                 -q ".[] | select(.author.login==\"app/dependabot\" or .author.login==\"dependabot[bot]\") | select(.headRefOid==\"$SHA\") | .number")
+          [ -n "$pr" ] || { echo "Pas de PR Dependabot ouverte à $SHA : rien à faire."; echo "ok=0" >> "$GITHUB_OUTPUT"; exit 0; }
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "ok=1" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout de la branche de la PR
+        if: steps.garde.outputs.ok == '1'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          fetch-depth: 0
+
+      - name: Le checkout est bien le SHA rouge, sinon on s'arrête
+        if: steps.garde.outputs.ok == '1'
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "La branche a bougé depuis le rouge : arrêt."; exit 1; }
+          echo ".reparateur-*" >> .git/info/exclude
+
+      - name: Journal d'échec et diagnostic d'outillage (sans IA)
+        id: diag
+        if: steps.garde.outputs.ok == '1'
+        env:
+          PR: ${{ steps.garde.outputs.pr }}
+        run: |
+          set -uo pipefail
+          gh run view "$RUN_ID" -R "$DEPOT" --log-failed > "$GITHUB_WORKSPACE/.reparateur-echec.log" 2>&1 || true
+          tail -c 200000 "$GITHUB_WORKSPACE/.reparateur-echec.log" > "$GITHUB_WORKSPACE/.reparateur-echec-fin.log"
+          rouges=$(gh api "repos/$DEPOT/commits/$SHA/check-runs?per_page=100" -q '[.check_runs[] | select(.conclusion=="failure" or .conclusion=="timed_out") | .name] | join(", ")')
+          echo "rouges=$rouges" >> "$GITHUB_OUTPUT"
+          outil=""
+          if grep -qE "No module named pip|pip: command not found|npx: not found|node: not found|Executable doesn.t exist at|playwright: not found|is not recognized as an internal" "$GITHUB_WORKSPACE/.reparateur-echec.log"; then
+            outil="1"
+          fi
+          echo "outil=$outil" >> "$GITHUB_OUTPUT"
+          if [ -n "$outil" ]; then
+            cat > "$GITHUB_WORKSPACE/.reparateur-commentaire.md" <<EOF
+          ### Réparateur IA : rouge d'outillage de runner, pas du code
+
+          CI rouge : \`$rouges\`. Le journal montre un outil absent du runner (\`pip\`, \`node\`, \`npx\` ou un navigateur Playwright).
+          **Aucune modification de code proposée** : le correctif est côté image des runners (ou dans le workflow, par
+          \`actions/setup-python\`, \`actions/setup-node\`, \`npx playwright install chromium\`), à faire par un agent runner.
+          Trace : \`$(grep -m1 -E "No module named pip|pip: command not found|npx: not found|node: not found|Executable doesn.t exist|playwright: not found" "$GITHUB_WORKSPACE/.reparateur-echec.log" | cut -c1-200)\`
+          EOF
+            gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
+            echo "Diagnostic d'outillage posté ; pas d'appel IA."
+          fi
+
+      - name: Plafond mensuel du dépôt (artefacts de coût)
+        id: plafond
+        if: steps.garde.outputs.ok == '1' && steps.diag.outputs.outil == ''
+        run: |
+          set -euo pipefail
+          mois=$(date -u +%Y%m)
+          echo "mois=$mois" >> "$GITHUB_OUTPUT"
+          micro=$(gh api --paginate "repos/$DEPOT/actions/artifacts?per_page=100" -q ".artifacts[] | select(.name|startswith(\"reparateur-cout-$mois-\")) | .name" \
+                  | sed -n 's/.*-u\([0-9]*\)$/\1/p' | awk '{s+=$1} END {print s+0}')
+          plafond=$(python3 -c "import sys; print(int(float(sys.argv[1])*1000000))" "$PLAFOND_USD")
+          echo "Coût du mois pour ce dépôt : $micro micro-dollars ; plafond : $plafond"
+          if [ "$micro" -ge "$plafond" ]; then
+            echo "plafond=atteint" >> "$GITHUB_OUTPUT"
+            echo "::warning::Plafond mensuel du dépôt atteint : pas d'appel IA ce mois-ci."
+          else
+            echo "plafond=ok" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          PLAFOND_USD: ${{ inputs.plafond_mois_depot_usd }}
+
+      - name: Node et dépendances (sans scripts, avant toute exposition de la clé)
+        if: steps.garde.outputs.ok == '1' && steps.diag.outputs.outil == '' && steps.plafond.outputs.plafond == 'ok'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Installer les dépendances du dépôt
+        id: install
+        if: steps.garde.outputs.ok == '1' && steps.diag.outputs.outil == '' && steps.plafond.outputs.plafond == 'ok'
+        run: |
+          set -uo pipefail
+          if npm ci --ignore-scripts > "$RUNNER_TEMP/npm-ci.log" 2>&1; then echo "ok=1" >> "$GITHUB_OUTPUT"; else echo "ok=0" >> "$GITHUB_OUTPUT"; tail -40 "$RUNNER_TEMP/npm-ci.log"; fi
+
+      - name: Installer le CLI Claude Code (version épinglée)
+        if: steps.install.outputs.ok == '1'
+        run: npm install -g @anthropic-ai/claude-code@2.1.322 > "$RUNNER_TEMP/cli.log" 2>&1
+
+      - name: Consigne pour le réparateur
+        if: steps.install.outputs.ok == '1'
+        env:
+          PR: ${{ steps.garde.outputs.pr }}
+          ROUGES: ${{ steps.diag.outputs.rouges }}
+        run: |
+          cat > "$GITHUB_WORKSPACE/.reparateur-consigne.md" <<EOF
+          Tu es le réparateur IA du dépôt $DEPOT. La PR Dependabot #$PR (branche $BRANCHE) a une CI rouge.
+          Contrôles rouges : $ROUGES. Journal d'échec tronqué : .reparateur-echec-fin.log (lis-le en entier avant d'agir).
+          Les dépendances sont installées (npm ci --ignore-scripts). Les scripts d'installation n'ont pas été lancés.
+
+          Règles, sans exception :
+          1. Corrige le code, la configuration ou l'usage de la dépendance, au plus petit changement qui fait passer la CI.
+          2. INTERDIT : affaiblir ou sauter un test (.skip, .only, xit, describe.skip, test.todo), supprimer un test,
+             ajouter @ts-ignore ou eslint-disable pour contourner, modifier .github/ ou .husky/.
+          3. Si une mise à jour casse une API : adapte l'appelant au nouveau comportement, pas le test à l'ancien.
+          4. Si un test rouge est LÉGITIME (il détecte une vraie régression qu'on ne peut corriger proprement), ne modifie
+             rien : écris pourquoi dans le rapport. C'est un résultat valable.
+          5. Vérifie avec les commandes du dépôt (lint, typecheck, test, build, audit selon package.json). Pas de commande
+             git commit ni push : le workflow s'en charge. N'imprime aucun secret.
+          6. Écris le rapport dans .reparateur-rapport.md : première ligne exacte « STATUT: REPARE » ou « STATUT: RENONCE »,
+             puis la cause en 3 lignes, les fichiers modifiés, et les commandes lancées avec leur résultat.
+          EOF
+
+      - name: Réparer (Claude Code, modèle et budget plafonnés)
+        id: claude
+        if: steps.install.outputs.ok == '1'
+        timeout-minutes: 30
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODELE: ${{ inputs.modele }}
+          MAX_TOURS: ${{ inputs.max_tours }}
+          BUDGET: ${{ inputs.budget_par_run_usd }}
+        run: |
+          set -uo pipefail
+          claude -p "$(cat "$GITHUB_WORKSPACE/.reparateur-consigne.md")" \
+            --model "$MODELE" --max-turns "$MAX_TOURS" --max-budget-usd "$BUDGET" \
+            --output-format json --permission-mode acceptEdits \
+            --allowedTools "Read" "Edit" "Write" "Glob" "Grep" "Bash(npm *)" "Bash(npx *)" "Bash(node *)" "Bash(git diff*)" "Bash(git status*)" "Bash(git log*)" "Bash(git show*)" "Bash(ls *)" "Bash(cat *)" \
+            > "$RUNNER_TEMP/claude.json" 2> "$RUNNER_TEMP/claude.err" || echo "claude a rendu un code non nul (voir le JSON)"
+          python3 - "$RUNNER_TEMP/claude.json" > "$RUNNER_TEMP/cout.txt" <<'PY' || echo 0 > "$RUNNER_TEMP/cout.txt"
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+              print(f"{float(d.get('total_cost_usd') or 0):.6f}")
+          except Exception:
+              print("0")
+          PY
+          echo "Coût de l'exécution (USD) : $(cat "$RUNNER_TEMP/cout.txt")"
+
+      - name: Enregistrer le coût (artefact nommé, lu par le plafond mensuel)
+        if: always() && steps.garde.outputs.ok == '1' && steps.plafond.outputs.mois != ''
+        id: nomcout
+        run: |
+          set -uo pipefail
+          c=$(cat "$RUNNER_TEMP/cout.txt" 2>/dev/null || echo 0)
+          micro=$(python3 -c "import sys; print(int(round(float(sys.argv[1])*1000000)))" "${c:-0}")
+          mkdir -p "$RUNNER_TEMP/cout" && echo "{\"mois\":\"$MOIS_ART\",\"run\":\"$RUN_ID\",\"usd\":$c}" > "$RUNNER_TEMP/cout/cout.json"
+          echo "nom=reparateur-cout-${MOIS_ART}-r${RUN_ID}-u${micro}" >> "$GITHUB_OUTPUT"
+        env:
+          MOIS_ART: ${{ steps.plafond.outputs.mois }}
+
+      - name: Publier le coût (artefact)
+        if: always() && steps.nomcout.outputs.nom != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.nomcout.outputs.nom }}
+          path: ${{ runner.temp }}/cout/cout.json
+          retention-days: 90
+
+      - name: Diff, garde-fous, commit par chemins, push, étiquette, CI relancée
+        if: steps.install.outputs.ok == '1'
+        env:
+          PR: ${{ steps.garde.outputs.pr }}
+        run: |
+          set -uo pipefail
+          rapport="$GITHUB_WORKSPACE/.reparateur-rapport.md"
+          [ -f "$rapport" ] || echo "STATUT: RENONCE (pas de rapport écrit)" > "$rapport"
+          statut=$(head -1 "$rapport" | grep -oE 'REPARE|RENONCE' | head -1)
+          fichiers=$(git ls-files -m -o --exclude-standard | grep -v '^\.reparateur-' || true)
+          motif=""
+          if [ -z "$fichiers" ]; then motif="Aucune modification du code."; fi
+          if echo "$fichiers" | grep -qE '^(\.github/|\.husky/)'; then motif="Modification de .github/ ou .husky/ : interdit au réparateur."; fi
+          if git diff -U0 | grep -E '^\+' | grep -vE '^\+\+\+' | grep -qE '\.skip\(|\.only\(|\bxit\(|\bxdescribe\(|test\.todo|@ts-ignore|eslint-disable|describe\.skip|it\.skip'; then
+            motif="Ajout d'un test sauté, isolé ou désactivé (.skip, .only, @ts-ignore, eslint-disable) : interdit."
+          fi
+          if [ -n "$(git ls-files -d)" ]; then motif="Suppression de fichier suivi : interdit au réparateur."; fi
+          if [ -n "$motif" ]; then
+            { echo "### Réparateur IA : aucun push"; echo; echo "$motif"; echo; echo '<details><summary>Rapport du réparateur</summary>'; echo; head -c 3000 "$rapport"; echo; echo '</details>'; } > "$GITHUB_WORKSPACE/.reparateur-commentaire.md"
+            gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
+            echo "Arrêt sans push : $motif"; exit 0
+          fi
+          if [ "$statut" != "REPARE" ]; then
+            { echo "### Réparateur IA : renonce, la PR reste rouge"; echo; echo "Le test rouge est jugé légitime ou la réparation n'a pas abouti. Aucune modification poussée."; echo; echo '<details><summary>Diagnostic</summary>'; echo; head -c 3000 "$rapport"; echo; echo '</details>'; } > "$GITHUB_WORKSPACE/.reparateur-commentaire.md"
+            gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
+            exit 0
+          fi
+          # Commit par chemins nommés (jamais git add -A)
+          echo "$fichiers" | while IFS= read -r f; do git add -- "$f"; done
+          cat > "$RUNNER_TEMP/msg.txt" <<EOF
+          fix(deps): réparation IA de la PR Dependabot #$PR (CI rouge)
+
+          $(head -c 1500 "$rapport")
+
+          Co-Authored-By: Claude <noreply@anthropic.com>
+          EOF
+          git -c user.name="reparateur-ia" -c user.email="reparateur-ia@users.noreply.github.com" commit -q -F "$RUNNER_TEMP/msg.txt"
+          git push -q origin "HEAD:refs/heads/$BRANCHE"
+          gh label create reparee-ia -R "$DEPOT" --color 0E8A16 --description "Réparée par le réparateur IA, CI relancée" 2>/dev/null || true
+          gh pr edit "$PR" -R "$DEPOT" --add-label reparee-ia
+          gh workflow run "$CI" -R "$DEPOT" --ref "$BRANCHE"
+          { echo "### Réparateur IA : réparation poussée, CI relancée"; echo; echo "Commit $(git rev-parse --short HEAD) poussé sur \`$BRANCHE\`, CI \`$CI\` relancée (workflow_dispatch)."; echo "La fusion automatique jugera le verdict vert (majeure seulement si hors base de données)."; echo; echo '<details><summary>Rapport du réparateur</summary>'; echo; head -c 3000 "$rapport"; echo; echo '</details>'; } > "$GITHUB_WORKSPACE/.reparateur-commentaire.md"
+          gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true

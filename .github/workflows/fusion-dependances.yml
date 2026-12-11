@@ -27,6 +27,10 @@ on:
         description: "Inutilisé depuis le 09/12 (plus d'attente post-fusion), gardé pour ne pas casser les appels"
         type: number
         default: 40
+      majeures_reparees:
+        description: "Accepte une majeure SEULEMENT si le réparateur IA l'a réparée (étiquette reparee-ia), CI verte, hors base de données. Défaut : refus (comportement d'avant)."
+        type: boolean
+        default: false
 
 jobs:
   fusion:
@@ -38,6 +42,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEPOT: ${{ github.repository }}
           BRANCHE_PR: ${{ github.event.workflow_run.head_branch }}
+          MAJEURES_REPAREES: ${{ inputs.majeures_reparees }}
           SHA_PR: ${{ github.event.workflow_run.head_sha }}
           CI: ${{ inputs.ci_workflow }}
           ATTENTE: ${{ inputs.attente_minutes }}
@@ -75,8 +80,20 @@ jobs:
           fi
           echo "PR #$pr, types de mise à jour : ${types:-AUCUN}"
           [ -n "$types" ] || { echo "::warning::Métadonnées Dependabot illisibles : pas de fusion automatique (PR #$pr laissée)."; exit 0; }
-          if printf '%s\n' "$types" | grep -qv -E '^version-update:semver-(patch|minor)$'; then
-            echo "::notice::Mise à jour majeure ou inconnue : PR #$pr laissée à un agent dep-upgrade."; exit 0
+          # Majeure : laissée, SAUF si le réparateur IA l'a réparée (étiquette reparee-ia, CI verte juste après), et si elle
+          # ne touche pas une base de données (jamais fusionnée seule). Une mise à jour de type inconnu reste refusée.
+          if printf '%s\n' "$types" | grep -qv -E '^version-update:semver-(patch|minor|major)$'; then
+            echo "::notice::Mise à jour de type inconnu : PR #$pr laissée."; exit 0
+          fi
+          if printf '%s\n' "$types" | grep -q 'semver-major'; then
+            if [ "$MAJEURES_REPAREES" != "true" ] || ! gh pr view "$pr" -R "$DEPOT" --json labels -q '.labels[].name' | grep -qx 'reparee-ia'; then
+              echo "::notice::Mise à jour majeure : PR #$pr laissée à un agent dep-upgrade (ni réparée par l'IA, ni autorisée)."; exit 0
+            fi
+            if printf '%s\n%s\n' "$msg" "$(gh pr view "$pr" -R "$DEPOT" --json title,body -q '.title + "\n" + .body')" \
+                 | grep -qiE '(postgres|pgsql|\bpg\b|mysql|mariadb|mongo|redis|sqlite|prisma|drizzle|typeorm|sequelize|knex|kysely|clickhouse|supabase)'; then
+              echo "::notice::Majeure de base de données : jamais fusionnée seule. PR #$pr laissée."; exit 0
+            fi
+            echo "PR #$pr : majeure réparée par l'IA (étiquette reparee-ia), hors base de données : règle de fusion habituelle."
           fi
 
           # Tous les contrôles du commit de tête : check-runs ET statuts (Cloudflare Pages publie un statut).
