@@ -184,45 +184,18 @@ jobs:
           3. Si une mise à jour casse une API : adapte l'appelant au nouveau comportement, pas le test à l'ancien.
           4. Si un test rouge est LÉGITIME (il détecte une vraie régression qu'on ne peut corriger proprement), ne modifie
              rien : écris pourquoi dans le rapport. C'est un résultat valable.
-          5. Vérifie avec les commandes du dépôt (lint, typecheck, test, build, audit selon package.json). Pas de commande
-             git commit ni push : le workflow s'en charge. N'imprime aucun secret.
+          5. Tu n'as AUCUN outil d'exécution : ne lance rien. Le workflow vérifie ton code (lint, typecheck, test) après ton tour.
+             Pas de commit ni de push. N'imprime aucun secret.
           6. Écris le rapport dans .reparateur-rapport.md : première ligne exacte « STATUT: REPARE » ou « STATUT: RENONCE »,
              puis la cause en 3 lignes, les fichiers modifiés, et les commandes lancées avec leur résultat.
           EOF
 
-      - name: Prérequis du scrub, fail-closed (bubblewrap doit fonctionner, sinon AUCUN appel IA)
-        id: scrub
+      - name: Réparer, tour 1 (Claude Code, lecture, édition, écriture, AUCUN outil Bash)
+        id: claude1
         if: steps.install.outputs.ok == '1'
-        env:
-          PR: ${{ steps.garde.outputs.pr }}
-        run: |
-          set -uo pipefail
-          if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc true >/dev/null 2>&1; then
-            echo "ok=1" >> "$GITHUB_OUTPUT"; echo "bubblewrap fonctionnel : le scrub peut s'appliquer."
-          else
-            echo "ok=0" >> "$GITHUB_OUTPUT"
-            cat > "$GITHUB_WORKSPACE/.reparateur-commentaire.md" <<'EOF'
-          ### Réparateur IA : NON ABOUTI, scrub impossible
-
-          bubblewrap (bwrap) absent ou refusé sur ce runner. Le scrub des identifiants (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB)
-          ne peut pas s'appliquer, donc Claude Code ne démarre pas. **Aucun appel IA, aucune clé exposée.**
-          Correctif : installer bubblewrap dans l'image des runners (voir la fiche de runner).
-          EOF
-            gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
-            echo "::error::NON ABOUTI : bubblewrap indisponible, réparation refusée (fail-closed)."
-            exit 1
-          fi
-
-      - name: Réparer (Claude Code, modèle et budget plafonnés)
-        id: claude
-        if: steps.install.outputs.ok == '1' && steps.scrub.outputs.ok == '1'
-        timeout-minutes: 30
+        timeout-minutes: 20
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Fermeture de la classe : la clé et le token GitHub ne doivent JAMAIS être hérités par les sous-processus Bash
-          # de Claude (npm test, scripts des dépendances). Le scrub retire les identifiants (doc officielle Claude Code,
-          # variable CLAUDE_CODE_SUBPROCESS_ENV_SCRUB) ; GH_TOKEN vidé ici, car le scrub garde GitHub tokens.
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
           GH_TOKEN: ""
           MODELE: ${{ inputs.modele }}
           MAX_TOURS: ${{ inputs.max_tours }}
@@ -232,17 +205,93 @@ jobs:
           claude -p "$(cat "$GITHUB_WORKSPACE/.reparateur-consigne.md")" \
             --model "$MODELE" --max-turns "$MAX_TOURS" --max-budget-usd "$BUDGET" \
             --output-format json --permission-mode acceptEdits \
-            --allowedTools "Read" "Edit" "Write" "Glob" "Grep" "Bash(npm *)" "Bash(npx *)" "Bash(node *)" "Bash(git diff*)" "Bash(git status*)" "Bash(git log*)" "Bash(git show*)" "Bash(ls *)" "Bash(cat *)" \
-            > "$RUNNER_TEMP/claude.json" 2> "$RUNNER_TEMP/claude.err" || echo "claude a rendu un code non nul (voir le JSON)"
-          python3 - "$RUNNER_TEMP/claude.json" > "$RUNNER_TEMP/cout.txt" <<'PY' || echo 0 > "$RUNNER_TEMP/cout.txt"
+            --tools "Read" "Edit" "Write" "Glob" "Grep" \
+            > "$RUNNER_TEMP/claude1.json" 2> "$RUNNER_TEMP/claude1.err" || echo "claude tour 1 : code de sortie non nul"
+          python3 - "$RUNNER_TEMP/claude1.json" > "$RUNNER_TEMP/cout1.txt" <<'PY' || echo 0 > "$RUNNER_TEMP/cout1.txt"
           import json, sys
           try:
-              d = json.load(open(sys.argv[1]))
+              L = json.load(open(sys.argv[1]))
+              d = L if isinstance(L, dict) else [x for x in L if x.get("type") == "result"][-1]
               print(f"{float(d.get('total_cost_usd') or 0):.6f}")
           except Exception:
               print("0")
           PY
-          echo "Coût de l'exécution (USD) : $(cat "$RUNNER_TEMP/cout.txt")"
+          echo "Coût tour 1 (USD) : $(cat "$RUNNER_TEMP/cout1.txt")"
+
+      - name: Vérification, SANS clé (seule étape où le code des dépendances s'exécute)
+        id: verif1
+        if: steps.install.outputs.ok == '1'
+        env:
+          GH_TOKEN: ""
+        run: |
+          set -uo pipefail
+          if { npm run -s lint --if-present && npm run -s typecheck --if-present && npm run -s test --if-present; } > "$RUNNER_TEMP/verif1.log" 2>&1; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          fi
+          tail -c 4000 "$RUNNER_TEMP/verif1.log" > "$GITHUB_WORKSPACE/.reparateur-verif.log"
+          tail -5 "$RUNNER_TEMP/verif1.log"
+
+      - name: Réparer, tour 2 (seulement si la vérification du tour 1 est rouge)
+        id: claude2
+        if: steps.install.outputs.ok == '1' && steps.verif1.outputs.ok == '0'
+        timeout-minutes: 20
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ""
+          MODELE: ${{ inputs.modele }}
+          MAX_TOURS: ${{ inputs.max_tours }}
+          BUDGET: ${{ inputs.budget_par_run_usd }}
+        run: |
+          set -uo pipefail
+          { cat "$GITHUB_WORKSPACE/.reparateur-consigne.md"; printf '\n%s\n' "TOUR 2 : la vérification du tour 1 a échoué. Son journal (fin) est dans .reparateur-verif.log : lis-le, corrige, puis réécris .reparateur-rapport.md."; } > "$RUNNER_TEMP/consigne2.md"
+          claude -p "$(cat "$RUNNER_TEMP/consigne2.md")" \
+            --model "$MODELE" --max-turns "$MAX_TOURS" --max-budget-usd "$BUDGET" \
+            --output-format json --permission-mode acceptEdits \
+            --tools "Read" "Edit" "Write" "Glob" "Grep" \
+            > "$RUNNER_TEMP/claude2.json" 2> "$RUNNER_TEMP/claude2.err" || echo "claude tour 2 : code de sortie non nul"
+          python3 - "$RUNNER_TEMP/claude2.json" > "$RUNNER_TEMP/cout2.txt" <<'PY' || echo 0 > "$RUNNER_TEMP/cout2.txt"
+          import json, sys
+          try:
+              L = json.load(open(sys.argv[1]))
+              d = L if isinstance(L, dict) else [x for x in L if x.get("type") == "result"][-1]
+              print(f"{float(d.get('total_cost_usd') or 0):.6f}")
+          except Exception:
+              print("0")
+          PY
+          echo "Coût tour 2 (USD) : $(cat "$RUNNER_TEMP/cout2.txt")"
+
+      - name: Vérification du tour 2, SANS clé
+        id: verif2
+        if: steps.claude2.outcome == 'success'
+        env:
+          GH_TOKEN: ""
+        run: |
+          set -uo pipefail
+          if { npm run -s lint --if-present && npm run -s typecheck --if-present && npm run -s test --if-present; } > "$RUNNER_TEMP/verif2.log" 2>&1; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          fi
+          tail -c 4000 "$RUNNER_TEMP/verif2.log" > "$GITHUB_WORKSPACE/.reparateur-verif.log"
+          tail -5 "$RUNNER_TEMP/verif2.log"
+
+      - name: Coût total des tours
+        if: always()
+        run: |
+          python3 - <<'PY' > "$RUNNER_TEMP/cout.txt"
+          import os
+          t = os.environ["RUNNER_TEMP"]
+          s = 0.0
+          for n in ("cout1.txt", "cout2.txt"):
+              try:
+                  s += float(open(os.path.join(t, n)).read().strip() or 0)
+              except Exception:
+                  pass
+          print(f"{s:.6f}")
+          PY
+          echo "Coût total (USD) : $(cat "$RUNNER_TEMP/cout.txt")"
 
       - name: Enregistrer le coût (artefact nommé, lu par le plafond mensuel)
         if: always() && steps.garde.outputs.ok == '1' && steps.plafond.outputs.mois != ''
@@ -265,8 +314,10 @@ jobs:
           retention-days: 90
 
       - name: Diff, garde-fous, commit par chemins, push, étiquette, CI relancée
-        if: steps.install.outputs.ok == '1' && steps.scrub.outputs.ok == '1'
+        if: steps.install.outputs.ok == '1'
         env:
+          V1: ${{ steps.verif1.outputs.ok }}
+          V2: ${{ steps.verif2.outputs.ok }}
           PR: ${{ steps.garde.outputs.pr }}
         run: |
           set -uo pipefail
@@ -288,6 +339,8 @@ jobs:
             gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
             echo "Arrêt sans push : $motif"; exit 0
           fi
+          v="$V1"; [ -n "$V2" ] && v="$V2"
+          if [ "$statut" = "REPARE" ] && [ "$v" != "1" ]; then statut=RENONCE; echo "Vérification finale rouge : aucun push."; fi
           if [ "$statut" != "REPARE" ]; then
             { echo "### Réparateur IA : renonce, la PR reste rouge"; echo; echo "Le test rouge est jugé légitime ou la réparation n'a pas abouti. Aucune modification poussée."; echo; echo '<details><summary>Diagnostic</summary>'; echo; head -c 3000 "$rapport"; echo; echo '</details>'; } > "$GITHUB_WORKSPACE/.reparateur-commentaire.md"
             gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
