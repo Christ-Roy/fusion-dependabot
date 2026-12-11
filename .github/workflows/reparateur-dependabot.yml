@@ -396,12 +396,12 @@ jobs:
             echo "pousse=1" >> "$GITHUB_OUTPUT"
           else
             cat "$RUNNER_TEMP/dispatch.err"
-            { echo "### Réparateur IA : en attente, rebase Dependabot demandé"; echo;
+            { echo "### Réparateur IA : en attente, recréation Dependabot demandée"; echo;
               echo "Le correctif est poussé (commit $(git rev-parse --short HEAD)), mais la CI n'a pas pu être relancée sur cette branche : son fichier de CI est ancien et n'accepte pas le déclenchement manuel (workflow_dispatch). Sans CI verte, la fusion ne part pas."; echo;
-              echo "@dependabot rebase"; echo;
-              echo "Raison : demande de rebase pour reprendre le fichier de CI à jour de la base. Une fois la branche réécrite, la CI se lance d'elle-même."; } > "$GITHUB_WORKSPACE/.reparateur-attente.md"
+              echo "@dependabot recreate"; echo;
+              echo "Raison : la branche a été modifiée par le réparateur, donc Dependabot ne peut plus la rebaser (il refuse : edited by someone other than Dependabot). Recréation depuis la base à jour, qui reprend le fichier de CI avec workflow_dispatch. Une fois la branche recréée, la CI se lance d'elle-même, puis la fusion."; } > "$GITHUB_WORKSPACE/.reparateur-attente.md"
             gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-attente.md" || true
-            echo "::notice::En attente : CI non relancée (branche sans workflow_dispatch), rebase Dependabot demandé. Pas un échec du réparateur."
+            echo "::notice::En attente : CI non relancée (branche sans workflow_dispatch), recréation Dependabot demandée. Pas un échec du réparateur."
           fi
           { echo "### Réparateur IA : réparation poussée, CI relancée"; echo; echo "Commit $(git rev-parse --short HEAD) poussé sur \`$BRANCHE\`, CI \`$CI\` relancée (workflow_dispatch)."; echo "La fusion automatique jugera le verdict vert (majeure seulement si hors base de données)."; echo; echo '<details><summary>Rapport du réparateur</summary>'; echo; head -c 3000 "$rapport"; echo; echo '</details>'; } > "$GITHUB_WORKSPACE/.reparateur-commentaire.md"
           gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
