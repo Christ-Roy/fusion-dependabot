@@ -91,6 +91,7 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_branch }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Le checkout est bien le SHA rouge, sinon on s'arrête
         if: steps.garde.outputs.ok == '1'
@@ -195,6 +196,11 @@ jobs:
         timeout-minutes: 30
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Fermeture de la classe : la clé et le token GitHub ne doivent JAMAIS être hérités par les sous-processus Bash
+          # de Claude (npm test, scripts des dépendances). Le scrub retire les identifiants (doc officielle Claude Code,
+          # variable CLAUDE_CODE_SUBPROCESS_ENV_SCRUB) ; GH_TOKEN vidé ici, car le scrub garde GitHub tokens.
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+          GH_TOKEN: ""
           MODELE: ${{ inputs.modele }}
           MAX_TOURS: ${{ inputs.max_tours }}
           BUDGET: ${{ inputs.budget_par_run_usd }}
@@ -272,7 +278,9 @@ jobs:
           Co-Authored-By: Claude <noreply@anthropic.com>
           EOF
           git -c user.name="reparateur-ia" -c user.email="reparateur-ia@users.noreply.github.com" commit -q -F "$RUNNER_TEMP/msg.txt"
-          git push -q origin "HEAD:refs/heads/$BRANCHE"
+          # Push authentifié par en-tête éphémère (pas de token persisté dans .git/config, checkout persist-credentials: false)
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push -q origin "HEAD:refs/heads/$BRANCHE"
           gh label create reparee-ia -R "$DEPOT" --color 0E8A16 --description "Réparée par le réparateur IA, CI relancée" 2>/dev/null || true
           gh pr edit "$PR" -R "$DEPOT" --add-label reparee-ia
           gh workflow run "$CI" -R "$DEPOT" --ref "$BRANCHE"
