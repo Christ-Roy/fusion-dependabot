@@ -380,13 +380,10 @@ jobs:
           fi
           # Commit par chemins nommés (jamais git add -A)
           echo "$fichiers" | while IFS= read -r f; do git add -- "$f"; done
-          cat > "$RUNNER_TEMP/msg.txt" <<EOF
-          fix(deps): réparation IA de la PR Dependabot #$PR (CI rouge)
-
-          $(head -c 1500 "$rapport")
-
-          Co-Authored-By: Claude <noreply@anthropic.com>
-          EOF
+          # Le message d'origine de Dependabot (dependency-name, update-type) est CONSERVÉ : la fusion le lit,
+          # sans lui elle refuse (« métadonnées illisibles », constaté sur yoga PR 24).
+          git log -1 --format=%B "$SHA" > "$RUNNER_TEMP/msg.txt"
+          { echo; echo "Réparation par le réparateur IA (CI rouge sur le commit précédent) :"; echo; head -c 1500 "$rapport"; echo; echo "Co-Authored-By: Claude <noreply@anthropic.com>"; } >> "$RUNNER_TEMP/msg.txt"
           git -c user.name="reparateur-ia" -c user.email="reparateur-ia@users.noreply.github.com" commit -q -F "$RUNNER_TEMP/msg.txt"
           # Push authentifié par en-tête éphémère (pas de token persisté dans .git/config, checkout persist-credentials: false)
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
