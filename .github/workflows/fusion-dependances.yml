@@ -1,0 +1,116 @@
+# =============================================================================
+# Fusion automatique des PR Dependabot quand la CI est verte (workflow réutilisable).
+#
+# Fusionne une PR ouverte par Dependabot si : toutes ses mises à jour sont semver patch ou minor (lues dans le commit,
+# sinon calculées depuis les versions « from A to B » ; en 0.x un changement de mineure compte en majeure), tous les
+# contrôles du commit de tête sont verts et au moins un l'est réellement, et la PR est à jour de la branche par défaut
+# ou n'a aucun fichier en commun avec ce qui y est arrivé depuis sa base. Sinon la PR est laissée, avec la raison.
+# Après fusion, la CI de la branche par défaut est relancée (un push fait par GITHUB_TOKEN ne déclenche aucun workflow),
+# sans l'attendre. Aucun secret : le GITHUB_TOKEN éphémère du dépôt appelant.
+#
+# Appel : voir README.md.
+# =============================================================================
+name: fusion-dependances
+
+on:
+  workflow_call:
+    inputs:
+      ci_workflow:
+        description: "Fichier de la CI du dépôt à relancer après fusion (ex. ci.yml)"
+        type: string
+        default: ci.yml
+      runs_on:
+        description: "Runners du job, en JSON (ex. [\"self-hosted\", \"linux\"])"
+        type: string
+        default: '["self-hosted"]'
+      attente_minutes:
+        description: "Inutilisé depuis le 09/12 (plus d'attente post-fusion), gardé pour ne pas casser les appels"
+        type: number
+        default: 40
+
+jobs:
+  fusion:
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 60
+    steps:
+      - name: Décider, fusionner, vérifier, revenir en arrière si rouge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPOT: ${{ github.repository }}
+          BRANCHE_PR: ${{ github.event.workflow_run.head_branch }}
+          SHA_PR: ${{ github.event.workflow_run.head_sha }}
+          CI: ${{ inputs.ci_workflow }}
+          ATTENTE: ${{ inputs.attente_minutes }}
+        run: |
+          set -euo pipefail
+          pr=$(gh pr list -R "$DEPOT" --head "$BRANCHE_PR" --state open --json number,author,headRefOid \
+                 -q ".[] | select(.author.login==\"app/dependabot\" or .author.login==\"dependabot[bot]\") | select(.headRefOid==\"$SHA_PR\") | .number")
+          [ -n "$pr" ] || { echo "Pas de PR Dependabot ouverte sur $BRANCHE_PR à $SHA_PR (déjà fusionnée, poussée depuis, ou pas Dependabot) : rien à faire."; exit 0; }
+
+          msg=$(gh api "repos/$DEPOT/commits/$SHA_PR" -q .commit.message)
+          types=$(printf '%s\n' "$msg" | sed -n 's/^ *update-type: *//p' | sort -u)
+          # 09/12/2026 : Dependabot n'écrit plus `update-type` dans le commit (seulement dependency-version). Repli : le type
+          # se calcule depuis les « from A to B » du titre, du commit et du corps de la PR, pour CHAQUE dépendance du bloc.
+          # Une seule dépendance sans paire lisible : AUCUN (pas de fusion). 0.x : un changement de mineure compte en majeure.
+          if [ -z "$types" ]; then
+            corps=$(gh pr view "$pr" -R "$DEPOT" --json title,body -q '.title + "\n" + .body')
+            types=$(printf '%s\n%s\n' "$msg" "$corps" | python3 -c '
+          import re, sys
+          t = sys.stdin.read()
+          noms = [x.strip(chr(34) + chr(39)) for x in re.findall(r"^\s*- dependency-name:\s*(\S+)", t, re.M)]
+          def classe(a, b):
+              pa, pb = [re.match(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", v) for v in (a, b)]
+              if not pa or not pb: return None
+              x = [int(g or 0) for g in pa.groups()]; y = [int(g or 0) for g in pb.groups()]
+              if x[0] != y[0] or (x[0] == 0 and x[1] != y[1]): return "major"
+              return "minor" if x[1] != y[1] else "patch"
+          sortie = set()
+          for n in noms:
+              m = re.search(r"(?:Bump|Bumps|Updates)\s+\[?`?" + re.escape(n) + r"`?\]?(?:\([^)]*\))?\s+from\s+`?v?([0-9][\w.+-]*?)`?\s+to\s+`?v?([0-9][\w.+-]*?)`?(?=\s|\.?$|\.\s|,)", t, re.M)
+              c = m and classe(m.group(1), m.group(2))
+              if not c: sys.exit(0)  # une dépendance illisible : rien, donc AUCUN
+              sortie.add("version-update:semver-" + c)
+          print("\n".join(sorted(sortie)))
+          ')
+          fi
+          echo "PR #$pr, types de mise à jour : ${types:-AUCUN}"
+          [ -n "$types" ] || { echo "::warning::Métadonnées Dependabot illisibles : pas de fusion automatique (PR #$pr laissée)."; exit 0; }
+          if printf '%s\n' "$types" | grep -qv -E '^version-update:semver-(patch|minor)$'; then
+            echo "::notice::Mise à jour majeure ou inconnue : PR #$pr laissée à un agent dep-upgrade."; exit 0
+          fi
+
+          # Tous les contrôles du commit de tête : check-runs ET statuts (Cloudflare Pages publie un statut).
+          runs=$(gh api "repos/$DEPOT/commits/$SHA_PR/check-runs?per_page=100" -q '[.check_runs[] | select(.name != "fusion")]')
+          n=$(jq 'length' <<<"$runs")
+          pas_verts=$(jq -r '[.[] | select(.status != "completed" or (.conclusion | IN("success","skipped","neutral") | not)) | .name] | join(", ")' <<<"$runs")
+          etats=$(gh api "repos/$DEPOT/commits/$SHA_PR/status" -q '[.statuses[] | select(.state != "success") | .context] | join(", ")')
+          [ "$n" -gt 0 ] || { echo "::warning::Aucun contrôle sur $SHA_PR : une CI absente n'est pas verte. PR #$pr laissée."; exit 0; }
+          # Un job sauté n'est pas un test passé (09/12 : une CI dont le job `tests` sautait sur Dependabot aurait fusionné à vide).
+          verts=$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$runs")
+          [ "$verts" -gt 0 ] || { echo "::warning::Aucun contrôle réellement vert sur $SHA_PR (tous sautés ou neutres). PR #$pr laissée."; exit 0; }
+          [ -z "$pas_verts" ] && [ -z "$etats" ] || { echo "::notice::Contrôles pas tous verts (${pas_verts}${etats:+ ; statuts : $etats}). PR #$pr laissée."; exit 0; }
+
+          defaut=$(gh api "repos/$DEPOT" -q .default_branch)
+          # En retard : Dependabot REFUSE « @dependabot rebase » venant du bot des workflows (« only users with push access »,
+          # vu le 09/12). On fusionne quand même si les commits arrivés sur la branche par défaut depuis la base de la PR ne
+          # touchent AUCUN fichier de la PR : les deux changements sont indépendants, et la CI relancée après fusion juge
+          # l'ensemble. Chevauchement : on ne fusionne pas (Dependabot rebase seul les PR en conflit ; sinon agent dep-upgrade).
+          read -r retard base_pr < <(gh api "repos/$DEPOT/compare/$defaut...$SHA_PR" -q '"\(.behind_by) \(.merge_base_commit.sha)"')
+          if [ "$retard" != 0 ]; then
+            fichiers_pr=$(gh api --paginate "repos/$DEPOT/pulls/$pr/files?per_page=100" -q '.[].filename' | sort -u)
+            fichiers_defaut=$(gh api "repos/$DEPOT/compare/$base_pr...$defaut" -q '.files[].filename' | sort -u)
+            communs=$(comm -12 <(printf '%s\n' "$fichiers_pr") <(printf '%s\n' "$fichiers_defaut") | grep -v '^$' || true)
+            if [ -n "$communs" ]; then
+              echo "::notice::PR #$pr en retard de $retard commit(s) et ces fichiers ont aussi changé sur $defaut : $(echo $communs). PR laissée (rebase nécessaire)."
+              exit 0
+            fi
+            echo "PR #$pr en retard de $retard commit(s), sans fichier commun avec $defaut : fusion, la CI de $defaut jugera l'ensemble."
+          fi
+
+          gh pr merge "$pr" -R "$DEPOT" --squash --delete-branch --match-head-commit "$SHA_PR"
+          sleep 5
+          fusion_sha=$(gh api "repos/$DEPOT/commits/$defaut" -q .sha)
+          # Un push fait par GITHUB_TOKEN ne déclenche aucun workflow : on relance la CI de la branche par défaut (déploiement et
+          # vérification de ce qui est servi), SANS l'attendre. Son verdict est suivi comme toute CI de déploiement (invariant I13).
+          gh workflow run "$CI" -R "$DEPOT" --ref "$defaut"
+          echo "Fusionné : #$pr -> $defaut @ ${fusion_sha:0:8}, contenu identique à celui testé. CI de $defaut relancée."
