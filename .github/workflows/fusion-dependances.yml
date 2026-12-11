@@ -27,6 +27,14 @@ on:
         description: "Inutilisé depuis le 09/12 (plus d'attente post-fusion), gardé pour ne pas casser les appels"
         type: number
         default: 40
+      branche:
+        description: "Branche de la PR, pour un lancement manuel (workflow_dispatch) ou par le réparateur. Vide = workflow_run."
+        type: string
+        default: ""
+      sha:
+        description: "SHA de la tête de la PR, pour un lancement manuel. Vide = workflow_run."
+        type: string
+        default: ""
       majeures_reparees:
         description: "Accepte une majeure SEULEMENT si le réparateur IA l'a réparée (étiquette reparee-ia), CI verte, hors base de données. Défaut : refus (comportement d'avant)."
         type: boolean
@@ -41,9 +49,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEPOT: ${{ github.repository }}
-          BRANCHE_PR: ${{ github.event.workflow_run.head_branch }}
+          BRANCHE_PR: ${{ inputs.branche || github.event.workflow_run.head_branch }}
           MAJEURES_REPAREES: ${{ inputs.majeures_reparees }}
-          SHA_PR: ${{ github.event.workflow_run.head_sha }}
+          SHA_PR: ${{ inputs.sha || github.event.workflow_run.head_sha }}
           CI: ${{ inputs.ci_workflow }}
           ATTENTE: ${{ inputs.attente_minutes }}
         run: |
