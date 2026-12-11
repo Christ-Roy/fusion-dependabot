@@ -118,6 +118,20 @@ jobs:
             echo "PR #$pr : majeure réparée par l'IA (étiquette reparee-ia), hors base de données : règle de fusion habituelle."
           fi
 
+          # PR en conflit : GitHub ne lance AUCUNE CI pull_request dessus, elle resterait « sans contrôle » pour toujours
+          # (11/12 : yoga #15 bloquée ainsi). On demande un rebase à Dependabot, une fois par commit de tête.
+          if [ "$(gh pr view "$pr" -R "$DEPOT" --json mergeable -q .mergeable)" = "CONFLICTING" ]; then
+            marque="rebase demandé pour ${SHA_PR:0:12}"
+            if gh pr view "$pr" -R "$DEPOT" --json comments -q '.comments[].body' | grep -qF "$marque"; then
+              echo "::warning::PR #$pr toujours en conflit après une demande de rebase sur ce commit : laissée à un agent dep-upgrade."
+            else
+              printf '@dependabot rebase\n\n%s : la PR est en conflit, aucune CI ne peut tourner dessus.\n' "$marque" \
+                | gh pr comment "$pr" -R "$DEPOT" --body-file -
+              echo "::notice::PR #$pr en conflit : rebase demandé à Dependabot, la CI repartira sur le nouveau commit."
+            fi
+            exit 0
+          fi
+
           # Tous les contrôles du commit de tête : check-runs ET statuts (Cloudflare Pages publie un statut).
           runs=$(gh api "repos/$DEPOT/commits/$SHA_PR/check-runs?per_page=100" -q '[.check_runs[] | select(.name != "fusion")]')
           n=$(jq 'length' <<<"$runs")
