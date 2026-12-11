@@ -35,6 +35,10 @@ on:
         description: "SHA de la tête de la PR, pour un lancement manuel. Vide = workflow_run."
         type: string
         default: ""
+      deploy_workflow:
+        description: "Fichier du déploiement de production à lancer après fusion (vide = aucun). Nécessaire : un push par GITHUB_TOKEN ne déclenche aucun déploiement."
+        type: string
+        default: ""
       majeures_reparees:
         description: "Accepte une majeure SEULEMENT si le réparateur IA l'a réparée (étiquette reparee-ia), CI verte, hors base de données. Défaut : refus (comportement d'avant)."
         type: boolean
@@ -51,6 +55,7 @@ jobs:
           DEPOT: ${{ github.repository }}
           BRANCHE_PR: ${{ inputs.branche || github.event.workflow_run.head_branch }}
           MAJEURES_REPAREES: ${{ inputs.majeures_reparees }}
+          DEPLOIEMENT: ${{ inputs.deploy_workflow }}
           SHA_PR: ${{ inputs.sha || github.event.workflow_run.head_sha }}
           CI: ${{ inputs.ci_workflow }}
           ATTENTE: ${{ inputs.attente_minutes }}
@@ -141,4 +146,6 @@ jobs:
           # Un push fait par GITHUB_TOKEN ne déclenche aucun workflow : on relance la CI de la branche par défaut (déploiement et
           # vérification de ce qui est servi), SANS l'attendre. Son verdict est suivi comme toute CI de déploiement (invariant I13).
           gh workflow run "$CI" -R "$DEPOT" --ref "$defaut"
+          # Le push de la fusion (GITHUB_TOKEN) ne déclenche pas le déploiement : on le lance ici si le dépôt en a un.
+          if [ -n "$DEPLOIEMENT" ]; then gh workflow run "$DEPLOIEMENT" -R "$DEPOT" --ref "$defaut" && echo "Déploiement lancé : $DEPLOIEMENT sur $defaut."; fi
           echo "Fusionné : #$pr -> $defaut @ ${fusion_sha:0:8}, contenu identique à celui testé. CI de $defaut relancée."
