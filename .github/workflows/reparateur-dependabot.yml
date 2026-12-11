@@ -190,9 +190,39 @@ jobs:
              puis la cause en 3 lignes, les fichiers modifiés, et les commandes lancées avec leur résultat.
           EOF
 
+      - name: Correctif de lock SANS IA (npm audit fix --package-lock-only, pas de clé, pas de code exécuté)
+        id: lockfix
+        if: steps.install.outputs.ok == '1' && steps.diag.outputs.outil == ''
+        env:
+          GH_TOKEN: ""
+        run: |
+          set -uo pipefail
+          if npm audit --audit-level=critical >/dev/null 2>&1; then echo "Aucune CVE critique : rien à corriger."; exit 0; fi
+          npm audit fix --package-lock-only --ignore-scripts > "$RUNNER_TEMP/lockfix.log" 2>&1 || true
+          echo "Après npm audit fix --package-lock-only :"; npm audit --audit-level=critical 2>&1 | tail -3 || true
+
+      - name: Vérification du correctif de lock, SANS clé (lint, typecheck, test, audit)
+        id: verif0
+        if: steps.install.outputs.ok == '1' && steps.diag.outputs.outil == ''
+        env:
+          GH_TOKEN: ""
+        run: |
+          set -uo pipefail
+          if { npm run -s lint --if-present && npm run -s typecheck --if-present && npm run -s test --if-present && npm audit --audit-level=critical; } > "$RUNNER_TEMP/verif0.log" 2>&1; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          fi
+          tail -c 4000 "$RUNNER_TEMP/verif0.log" > "$GITHUB_WORKSPACE/.reparateur-verif.log"
+
+      - name: Rapport sans IA quand le correctif de lock suffit
+        if: steps.verif0.outputs.ok == '1'
+        run: |
+          printf '%s\n\n%s\n' "STATUT: REPARE" "Correctif de lock par npm audit fix --package-lock-only (sans IA, sans clé, sans code exécuté). Vérification verte : lint, typecheck, test, audit critique." > "$GITHUB_WORKSPACE/.reparateur-rapport.md"
+
       - name: Réparer, tour 1 (Claude Code, lecture, édition, écriture, AUCUN outil Bash)
         id: claude1
-        if: steps.install.outputs.ok == '1'
+        if: steps.install.outputs.ok == '1' && steps.verif0.outputs.ok == '0'
         timeout-minutes: 20
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -220,12 +250,12 @@ jobs:
 
       - name: Vérification, SANS clé (seule étape où le code des dépendances s'exécute)
         id: verif1
-        if: steps.install.outputs.ok == '1'
+        if: steps.claude1.outcome == 'success'
         env:
           GH_TOKEN: ""
         run: |
           set -uo pipefail
-          if { npm run -s lint --if-present && npm run -s typecheck --if-present && npm run -s test --if-present; } > "$RUNNER_TEMP/verif1.log" 2>&1; then
+          if { npm run -s lint --if-present && npm run -s typecheck --if-present && npm run -s test --if-present && npm audit --audit-level=critical; } > "$RUNNER_TEMP/verif1.log" 2>&1; then
             echo "ok=1" >> "$GITHUB_OUTPUT"
           else
             echo "ok=0" >> "$GITHUB_OUTPUT"
@@ -269,7 +299,7 @@ jobs:
           GH_TOKEN: ""
         run: |
           set -uo pipefail
-          if { npm run -s lint --if-present && npm run -s typecheck --if-present && npm run -s test --if-present; } > "$RUNNER_TEMP/verif2.log" 2>&1; then
+          if { npm run -s lint --if-present && npm run -s typecheck --if-present && npm run -s test --if-present && npm audit --audit-level=critical; } > "$RUNNER_TEMP/verif2.log" 2>&1; then
             echo "ok=1" >> "$GITHUB_OUTPUT"
           else
             echo "ok=0" >> "$GITHUB_OUTPUT"
@@ -316,7 +346,7 @@ jobs:
       - name: Diff, garde-fous, commit par chemins, push, étiquette, CI relancée
         if: steps.install.outputs.ok == '1'
         env:
-          V1: ${{ steps.verif1.outputs.ok }}
+          V1: ${{ steps.verif1.outputs.ok || steps.verif0.outputs.ok }}
           V2: ${{ steps.verif2.outputs.ok }}
           PR: ${{ steps.garde.outputs.pr }}
         run: |
