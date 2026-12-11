@@ -107,7 +107,10 @@ jobs:
           [ "$verts" -gt 0 ] || { echo "::warning::Aucun contrôle réellement vert sur $SHA_PR (tous sautés ou neutres). PR #$pr laissée."; exit 0; }
           [ -z "$pas_verts" ] && [ -z "$etats" ] || { echo "::notice::Contrôles pas tous verts (${pas_verts}${etats:+ ; statuts : $etats}). PR #$pr laissée."; exit 0; }
 
-          defaut=$(gh api "repos/$DEPOT" -q .default_branch)
+          # Branche de référence = celle que vise la PR (11/12 : un dépôt dont le tronc est `staging` recevait ses PR
+          # Dependabot sur staging, mais le retard était mesuré contre `main` et la CI relancée sur `main`).
+          defaut=$(gh pr view "$pr" -R "$DEPOT" --json baseRefName -q .baseRefName)
+          [ -n "$defaut" ] || { echo "::warning::Branche visée par la PR #$pr illisible : PR laissée."; exit 0; }
           # En retard : Dependabot REFUSE « @dependabot rebase » venant du bot des workflows (« only users with push access »,
           # vu le 09/12). On fusionne quand même si les commits arrivés sur la branche par défaut depuis la base de la PR ne
           # touchent AUCUN fichier de la PR : les deux changements sont indépendants, et la CI relancée après fusion juge
