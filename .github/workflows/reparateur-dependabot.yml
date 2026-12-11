@@ -265,7 +265,8 @@ jobs:
 
       - name: Réparer, tour 2 (seulement si la vérification du tour 1 est rouge)
         id: claude2
-        if: steps.install.outputs.ok == '1' && steps.verif1.outputs.ok == '0'
+        # Une sortie d'étape sautée vaut '0' dans une comparaison GitHub : on exige que le tour 1 ait tourné.
+        if: steps.install.outputs.ok == '1' && steps.claude1.outcome == 'success' && steps.verif1.outputs.ok == '0'
         timeout-minutes: 20
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
