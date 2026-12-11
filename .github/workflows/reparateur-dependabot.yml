@@ -190,9 +190,32 @@ jobs:
              puis la cause en 3 lignes, les fichiers modifiés, et les commandes lancées avec leur résultat.
           EOF
 
+      - name: Prérequis du scrub, fail-closed (bubblewrap doit fonctionner, sinon AUCUN appel IA)
+        id: scrub
+        if: steps.install.outputs.ok == '1'
+        env:
+          PR: ${{ steps.garde.outputs.pr }}
+        run: |
+          set -uo pipefail
+          if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc true >/dev/null 2>&1; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"; echo "bubblewrap fonctionnel : le scrub peut s'appliquer."
+          else
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+            cat > "$GITHUB_WORKSPACE/.reparateur-commentaire.md" <<'EOF'
+          ### Réparateur IA : NON ABOUTI, scrub impossible
+
+          bubblewrap (bwrap) absent ou refusé sur ce runner. Le scrub des identifiants (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB)
+          ne peut pas s'appliquer, donc Claude Code ne démarre pas. **Aucun appel IA, aucune clé exposée.**
+          Correctif : installer bubblewrap dans l'image des runners (voir la fiche de runner).
+          EOF
+            gh pr comment "$PR" -R "$DEPOT" --body-file "$GITHUB_WORKSPACE/.reparateur-commentaire.md" || true
+            echo "::error::NON ABOUTI : bubblewrap indisponible, réparation refusée (fail-closed)."
+            exit 1
+          fi
+
       - name: Réparer (Claude Code, modèle et budget plafonnés)
         id: claude
-        if: steps.install.outputs.ok == '1'
+        if: steps.install.outputs.ok == '1' && steps.scrub.outputs.ok == '1'
         timeout-minutes: 30
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -242,7 +265,7 @@ jobs:
           retention-days: 90
 
       - name: Diff, garde-fous, commit par chemins, push, étiquette, CI relancée
-        if: steps.install.outputs.ok == '1'
+        if: steps.install.outputs.ok == '1' && steps.scrub.outputs.ok == '1'
         env:
           PR: ${{ steps.garde.outputs.pr }}
         run: |
