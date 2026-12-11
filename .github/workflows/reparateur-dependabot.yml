@@ -254,6 +254,8 @@ jobs:
           motif=""
           if [ -z "$fichiers" ]; then motif="Aucune modification du code."; fi
           if echo "$fichiers" | grep -qE '^(\.github/|\.husky/)'; then motif="Modification de .github/ ou .husky/ : interdit au réparateur."; fi
+          # Un test ne se modifie jamais : changer une valeur attendue affaiblit le test autant qu'un .skip.
+          if echo "$fichiers" | grep -qiE '(^|/)(test|tests|__tests__|spec)/|\.(test|spec)\.[cm]?[jt]sx?$'; then motif="Modification d'un fichier de test : interdit au réparateur (un test rouge reste rouge)."; fi
           if git diff -U0 | grep -E '^\+' | grep -vE '^\+\+\+' | grep -qE '\.skip\(|\.only\(|\bxit\(|\bxdescribe\(|test\.todo|@ts-ignore|eslint-disable|describe\.skip|it\.skip'; then
             motif="Ajout d'un test sauté, isolé ou désactivé (.skip, .only, @ts-ignore, eslint-disable) : interdit."
           fi
