@@ -22,7 +22,7 @@ on:
       runs_on:
         description: "Runners du job, en JSON (ex. [\"self-hosted\", \"linux\"])"
         type: string
-        default: '["self-hosted"]'
+        default: '["self-hosted", "veridian-jit"]'   # le broker ne sert que veridian-jit : un job « self-hosted » seul ne part jamais
       attente_minutes:
         description: "Inutilisé depuis le 09/12 (plus d'attente post-fusion), gardé pour ne pas casser les appels"
         type: number
