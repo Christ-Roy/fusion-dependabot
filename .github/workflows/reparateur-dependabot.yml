@@ -87,7 +87,7 @@ jobs:
 
       - name: Checkout de la branche de la PR
         if: steps.garde.outputs.ok == '1'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_branch }}
           fetch-depth: 0
@@ -151,7 +151,7 @@ jobs:
 
       - name: Node et dépendances (sans scripts, avant toute exposition de la clé)
         if: steps.garde.outputs.ok == '1' && steps.diag.outputs.outil == '' && steps.plafond.outputs.plafond == 'ok'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node_version }}
 
@@ -338,7 +338,7 @@ jobs:
 
       - name: Publier le coût (artefact)
         if: always() && steps.nomcout.outputs.nom != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.nomcout.outputs.nom }}
           path: ${{ runner.temp }}/cout/cout.json
