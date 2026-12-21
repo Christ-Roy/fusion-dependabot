@@ -11,3 +11,5 @@ updates:
         update-types: [minor, patch]
       actions-majeures:
         update-types: [major]
+    cooldown:
+      default-days: 7
