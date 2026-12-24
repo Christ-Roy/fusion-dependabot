@@ -49,13 +49,13 @@ git -c user.name="${GIT_AUTHOR_NAME:-veridian-deployer}" -c user.email="${GIT_AU
   commit -q -m "deploiement : $TAG [skip ci]" -- "$FICHIER" || fin "NON ABOUTI : commit impossible" 2
 COMMIT="$(git rev-parse HEAD)"; out commit "$COMMIT"
 
-poussé=0
+pousse=0
 for i in 1 2 3 4; do
-  if git push -q origin HEAD:"$BRANCHE"; then poussé=1; break; fi
+  if git push -q origin HEAD:"$BRANCHE"; then pousse=1; break; fi
   git pull -q --rebase origin "$BRANCHE" || fin "NON ABOUTI : rebase impossible" 2
   COMMIT="$(git rev-parse HEAD)"
 done
-[ "$poussé" = 1 ] || fin "NON ABOUTI : push refusé après 4 essais" 2
+[ "$pousse" = 1 ] || fin "NON ABOUTI : push refusé après 4 essais" 2
 echo "commit pousse : $(git rev-parse --short HEAD)"
 
 if attendre "$TAG"; then fin "servi : $TAG" 0; fi
@@ -65,7 +65,7 @@ if [ "$RETOUR" != "true" ]; then fin "NON ABOUTI : $TAG non servi, retour arriè
 git revert --no-edit "$COMMIT" >/dev/null 2>&1 || fin "NON ABOUTI : revert impossible, intervention humaine" 2
 for i in 1 2 3 4; do
   git push -q origin HEAD:"$BRANCHE" && break
-  git pull -q --rebase origin "$BRANCHE" || fin "NON ABOUTI : revert non poussé" 2
+  git pull -q --rebase origin "$BRANCHE" || fin "NON ABOUTI : revert non pousse" 2
 done
 if [ -n "$VP" ] && attendre "$VP"; then fin "RETOUR ARRIERE : $VP de nouveau servie" 3; fi
-fin "NON ABOUTI : revert poussé, $VP pas encore servie : à vérifier" 2
+fin "NON ABOUTI : revert pousse, $VP pas encore servie : à vérifier" 2
