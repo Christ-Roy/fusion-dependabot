@@ -48,8 +48,9 @@ if git diff --quiet -- "$FICHIER"; then
   attendre "$TAG" && fin "servi : $TAG" 0 || fin "NON ABOUTI : $TAG pas servi (le fichier est deja a ce tag)" 2
 fi
 
-git commit -q -m "deploiement : $TAG [skip ci]" -- "$FICHIER" || fin "NON ABOUTI : commit impossible" 2
-COMMIT="$(git rev-parse HEAD)"; out commit "$COMMIT"
+# Le fichier dans le message : sinon staging et prod donnent deux commits identiques.
+git commit -q -m "deploiement : $TAG ($FICHIER) [skip ci]" -- "$FICHIER" || fin "NON ABOUTI : commit impossible" 2
+COMMIT="$(git rev-parse HEAD)"
 
 pousse=0
 for i in 1 2 3 4; do
@@ -58,6 +59,7 @@ for i in 1 2 3 4; do
   COMMIT="$(git rev-parse HEAD)"
 done
 [ "$pousse" = 1 ] || fin "NON ABOUTI : push refusé après 4 essais" 2
+out commit "$COMMIT"   # apres le push : un rebase de nouvelle tentative change le SHA, l ancien n existe pas dans le depot
 echo "commit pousse : $(git rev-parse --short HEAD)"
 
 if attendre "$TAG"; then fin "servi : $TAG" 0; fi
@@ -65,9 +67,12 @@ echo "::error::$TAG jamais servi dans le délai"
 
 if [ "$RETOUR" != "true" ]; then fin "NON ABOUTI : $TAG non servi, retour arrière désactivé" 2; fi
 git revert --no-edit "$COMMIT" >/dev/null 2>&1 || fin "NON ABOUTI : revert impossible, intervention humaine" 2
+pousse=0
 for i in 1 2 3 4; do
-  git push -q origin HEAD:"$BRANCHE" && break
+  if git push -q origin HEAD:"$BRANCHE"; then pousse=1; break; fi
   git pull -q --rebase origin "$BRANCHE" || fin "NON ABOUTI : revert non pousse" 2
 done
+# Sans ce controle : l ancienne version, jamais remplacee, faisait annoncer un retour arriere que Git n a pas recu.
+[ "$pousse" = 1 ] || fin "NON ABOUTI : revert non pousse apres 4 essais, le depot porte encore $TAG" 2
 if [ -n "$VP" ] && attendre "$VP"; then fin "RETOUR ARRIERE : $VP de nouveau servie" 3; fi
 fin "NON ABOUTI : revert pousse, $VP pas encore servie : à vérifier" 2
