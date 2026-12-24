@@ -1,0 +1,81 @@
+# Construire, contrôler et publier une image : LA suite commune à toutes nos apps (24/12/2026). Avant, chaque dépôt la réécrivait à sa façon.
+# Runner exigé : [self-hosted, veridian-jit-build] (buildah sans démon, Trivy installé). Rien n'est publié si un contrôle échoue.
+#   - uses: Christ-Roy/fusion-dependabot/image@main
+#     with: { image: ghcr.io/veridian-site/mon-app, tag: v1.2.3, mot_de_passe: "${{ secrets.GITHUB_TOKEN }}" }
+# Dépôt PUBLIC : aucun secret, aucun nom de client ici.
+name: Image Veridian
+description: Construit une image avec buildah, la scanne avec Trivy, l'essaie, puis la publie
+inputs:
+  image: { description: "Nom complet, sans tag (ghcr.io/compte/app)", required: true }
+  tag: { description: "Tag de version, jamais latest", required: true }
+  tags_en_plus: { description: "Autres tags à poser, séparés par des espaces", default: "" }
+  contexte: { description: "Dossier de construction", default: "." }
+  dockerfile: { description: "Chemin du Dockerfile (vide : <contexte>/Dockerfile)", default: "" }
+  cible: { description: "Étape finale du Dockerfile (vide : la dernière)", default: "" }
+  cible_test: { description: "Étape à construire d'abord : son échec arrête tout (vide : aucune)", default: "" }
+  arguments: { description: "Arguments de construction, un NOM=valeur par ligne. Jamais un secret : ils restent lisibles dans l'image.", default: "" }
+  etiquettes: { description: "Étiquettes d'image, une nom=valeur par ligne", default: "" }
+  essai: { description: "Commande lancée DANS l'image avant publication (vide : aucune)", default: "" }
+  severite: { description: "Gravités Trivy bloquantes quand un correctif existe", default: "CRITICAL,HIGH" }
+  utilisateur: { description: "Compte du registre", default: "${{ github.actor }}" }
+  mot_de_passe: { description: "Jeton du registre (GITHUB_TOKEN avec packages: write)", required: true }
+outputs:
+  empreinte: { description: "sha256 de l'image publiée", value: "${{ steps.publier.outputs.empreinte }}" }
+  reference: { description: "image@sha256 à déployer", value: "${{ steps.publier.outputs.reference }}" }
+runs:
+  using: composite
+  steps:
+    - name: Entrées et outils
+      shell: bash
+      env: { IMAGE: "${{ inputs.image }}", TAG: "${{ inputs.tag }}" }
+      run: |
+        set -euo pipefail
+        [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ && "$TAG" != latest ]] || { echo "::error::tag refusé : « $TAG »"; exit 1; }
+        [[ "$IMAGE" =~ ^[a-z0-9.-]+(/[a-z0-9._-]+)+$ ]] || { echo "::error::image refusée : « $IMAGE »"; exit 1; }
+        for o in buildah trivy; do command -v "$o" >/dev/null || { echo "::error::$o absent : ce travail doit tourner sur [self-hosted, veridian-jit-build]"; exit 1; }; done
+        echo "magasin : $(buildah info --format '{{.store.GraphDriverName}}')"
+    - name: Connexion au registre
+      shell: bash
+      env: { IMAGE: "${{ inputs.image }}", UTILISATEUR: "${{ inputs.utilisateur }}", MOT_DE_PASSE: "${{ inputs.mot_de_passe }}" }
+      run: printf '%s' "$MOT_DE_PASSE" | buildah login --username "$UTILISATEUR" --password-stdin "${IMAGE%%/*}"
+    - name: Construction
+      shell: bash
+      env: { IMAGE: "${{ inputs.image }}", TAG: "${{ inputs.tag }}", CONTEXTE: "${{ inputs.contexte }}", DOCKERFILE: "${{ inputs.dockerfile }}", CIBLE: "${{ inputs.cible }}", CIBLE_TEST: "${{ inputs.cible_test }}", ARGUMENTS: "${{ inputs.arguments }}", ETIQUETTES: "${{ inputs.etiquettes }}" }
+      run: |
+        set -euo pipefail
+        o=(--format docker --isolation chroot --layers --pull=newer -f "${DOCKERFILE:-$CONTEXTE/Dockerfile}")
+        while IFS= read -r l; do [ -n "$l" ] && o+=(--build-arg "$l"); done <<<"$ARGUMENTS"
+        [ -z "$CIBLE_TEST" ] || nice -n 19 buildah bud "${o[@]}" --target "$CIBLE_TEST" -t "essai-image:$TAG" "$CONTEXTE"
+        [ -z "$CIBLE" ] || o+=(--target "$CIBLE")
+        o+=(--label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA")
+        while IFS= read -r l; do [ -n "$l" ] && o+=(--label "$l"); done <<<"$ETIQUETTES"
+        nice -n 19 buildah bud "${o[@]}" -t "$IMAGE:$TAG" "$CONTEXTE"
+    - name: Trivy (avant publication)
+      shell: bash
+      env: { IMAGE: "${{ inputs.image }}", TAG: "${{ inputs.tag }}", SEVERITE: "${{ inputs.severite }}" }
+      run: |
+        set -euo pipefail
+        t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
+        buildah push "$IMAGE:$TAG" "docker-archive:$t/image.tar:scan:x"
+        nice -n 19 trivy image --input "$t/image.tar" --scanners vuln --severity "$SEVERITE" --ignore-unfixed --exit-code 1 --no-progress
+    - name: Essai dans l'image
+      if: inputs.essai != ''
+      shell: bash
+      env: { IMAGE: "${{ inputs.image }}", TAG: "${{ inputs.tag }}", ESSAI: "${{ inputs.essai }}" }
+      run: |
+        set -euo pipefail
+        c="$(buildah from --isolation chroot "$IMAGE:$TAG")"; trap 'buildah rm "$c" >/dev/null 2>&1 || true' EXIT
+        buildah run --isolation chroot "$c" -- sh -c "$ESSAI"
+    - name: Publication (trois essais)
+      id: publier
+      shell: bash
+      env: { IMAGE: "${{ inputs.image }}", TAG: "${{ inputs.tag }}", EN_PLUS: "${{ inputs.tags_en_plus }}" }
+      run: |
+        set -euo pipefail
+        d="$(mktemp)"
+        pousser() { local i; for i in 1 2 3; do buildah push --digestfile "$d" "$IMAGE:$TAG" "docker://$IMAGE:$1" && return 0; sleep $((i * 15)); done; echo "::error::publication de $1 : trois échecs"; return 1; }
+        pousser "$TAG"; e="$(cat "$d")"
+        for t in $EN_PLUS; do pousser "$t"; done
+        [[ "$e" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::empreinte illisible"; exit 1; }
+        { echo "empreinte=$e"; echo "reference=$IMAGE@$e"; } >> "$GITHUB_OUTPUT"
+        echo "Image publiée : \`$IMAGE:$TAG@$e\`" >> "$GITHUB_STEP_SUMMARY"
