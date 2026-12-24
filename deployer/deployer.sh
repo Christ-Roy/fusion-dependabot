@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Sorties : 0 servi, 1 refus, 2 non abouti, 3 retour arrière fait. Aucun secret ici : le jeton est celui du checkout.
 set -uo pipefail
+# Identite git pour TOUT le script (commit, rebase de nouvelle tentative, revert) : aucune n est posee par actions/checkout.
+export GIT_AUTHOR_NAME="${GIT_AUTHOR_NAME:-veridian-deployer}" GIT_AUTHOR_EMAIL="${GIT_AUTHOR_EMAIL:-deployer@veridian.site}"
+export GIT_COMMITTER_NAME="${GIT_COMMITTER_NAME:-veridian-deployer}" GIT_COMMITTER_EMAIL="${GIT_COMMITTER_EMAIL:-deployer@veridian.site}"
 out() { [ -n "${GITHUB_OUTPUT:-}" ] && echo "$1=$2" >> "$GITHUB_OUTPUT"; }
 fin() { echo "$1"; exit "$2"; }
 
@@ -45,8 +48,7 @@ if git diff --quiet -- "$FICHIER"; then
   attendre "$TAG" && fin "servi : $TAG" 0 || fin "NON ABOUTI : $TAG pas servi (le fichier est deja a ce tag)" 2
 fi
 
-git -c user.name="${GIT_AUTHOR_NAME:-veridian-deployer}" -c user.email="${GIT_AUTHOR_EMAIL:-deployer@veridian.site}" \
-  commit -q -m "deploiement : $TAG [skip ci]" -- "$FICHIER" || fin "NON ABOUTI : commit impossible" 2
+git commit -q -m "deploiement : $TAG [skip ci]" -- "$FICHIER" || fin "NON ABOUTI : commit impossible" 2
 COMMIT="$(git rev-parse HEAD)"; out commit "$COMMIT"
 
 pousse=0
