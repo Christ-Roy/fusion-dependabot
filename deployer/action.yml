@@ -1,0 +1,45 @@
+# Déployer une version : commit du tag dans le dépôt (Argo CD suit la branche), puis attente de la version
+# RÉELLEMENT servie. Un écart → retour arrière automatique (git revert du commit de déploiement, vérifié à son tour).
+# Une seule logique pour toutes les apps (modèle veridian-cluster/scripts/deployer-tag.sh).
+# Usage :
+#   - uses: Christ-Roy/fusion-dependabot/deployer@<sha>
+#     with:
+#       tag: ${{ github.sha }}
+#       fichier: deploy/k8s/valeurs.yaml
+#       substitutions: |
+#         ^(image: \{ depot: ghcr\.io/[^,]+, tag: )[^ }]+( \})=>\g<1>{TAG}\g<2>
+#         ^(      VERSION_PASSERELLE: ).*=>\g<1>{TAG}
+#       url_sante: https://passerelle.example/sante
+#       mot_de_passe: ${{ secrets.GITHUB_TOKEN }}
+# Sorties : 0 servi à la bonne version ; 1 refus (entrée invalide) ; 2 non abouti (push ou version jamais servie) ;
+# 3 retour arrière fait (la version précédente est de nouveau servie). Le job doit avoir contents: write.
+name: Déployer Veridian
+description: Commit du tag d'image dans le dépôt, attente de la version servie, retour arrière sur écart
+inputs:
+  tag: { description: "Tag à déployer (sha de commit, jamais latest)", required: true }
+  fichier: { description: "Fichier de valeurs à modifier", required: true }
+  substitutions: { description: "Une règle par ligne : regex=>remplacement avec {TAG}. Chaque regex doit matcher exactement une fois.", required: true }
+  url_sante: { description: "URL publique qui répond la version servie (JSON avec un champ version). Vide : pas d'attente.", default: "" }
+  cle_version: { description: "Champ JSON portant la version", default: "version" }
+  delai_minutes: { description: "Délai d'attente de la version servie", default: "15" }
+  branche: { description: "Branche suivie par Argo CD", default: "dev" }
+  retour_arriere: { description: "true : revert automatique sur écart", default: "true" }
+outputs:
+  version_precedente: { description: "Version servie avant le déploiement", value: "${{ steps.deployer.outputs.version_precedente }}" }
+  commit: { description: "Commit de déploiement (vide si déjà à ce tag)", value: "${{ steps.deployer.outputs.commit }}" }
+runs:
+  using: composite
+  steps:
+    - name: Déploiement (tag, commit, attente, retour arrière)
+      id: deployer
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+        FICHIER: ${{ inputs.fichier }}
+        SUBSTITUTIONS: ${{ inputs.substitutions }}
+        URL_SANTE: ${{ inputs.url_sante }}
+        CLE_VERSION: ${{ inputs.cle_version }}
+        DELAI: ${{ inputs.delai_minutes }}
+        BRANCHE: ${{ inputs.branche }}
+        RETOUR: ${{ inputs.retour_arriere }}
+      run: bash "${{ github.action_path }}/deployer.sh"
