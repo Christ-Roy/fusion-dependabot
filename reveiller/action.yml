@@ -1,0 +1,23 @@
+# Réveiller des préproductions avant une batterie de tests : elles s'arrêtent après 30 minutes sans visite.
+# À placer juste avant les tests. Une batterie qui n'appelle pas une app pendant 30 minutes doit la réveiller de nouveau.
+# Usage :
+#   - uses: Christ-Roy/fusion-dependabot/reveiller@<sha>
+#     with:
+#       adresses: |
+#         https://app-a.exemple/sante
+#         https://app-b.exemple/api/health|204
+# Sorties : 0 toutes debout ; 1 une app muette dans le délai ; 2 non abouti (adresse illisible ou absente).
+name: Réveiller des préproductions
+description: Réveille des apps endormies et attend leur vraie réponse
+inputs:
+  adresses: { description: "Une adresse de santé par ligne, avec |code si le code attendu n'est pas 200 à 399", required: true }
+  delai_secondes: { description: "Délai commun à toutes les adresses", default: "300" }
+runs:
+  using: composite
+  steps:
+    - name: Réveil des préproductions
+      shell: bash
+      env: { ADRESSES: "${{ inputs.adresses }}", DELAI: "${{ inputs.delai_secondes }}" }
+      run: |
+        mapfile -t liste < <(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' <<<"$ADRESSES" | grep -v '^\(#.*\)\?$')
+        bash "${{ github.action_path }}/reveiller.sh" "${liste[@]}"

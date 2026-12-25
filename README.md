@@ -43,3 +43,15 @@ Une seule suite pour toutes les apps : buildah, étape de test facultative, Triv
           tag: v1.2.3
           mot_de_passe: ${{ secrets.GITHUB_TOKEN }}
 ```
+
+## Action `reveiller` : réveiller des préproductions avant une batterie
+
+Une préproduction s'arrête après 30 minutes sans visite. À placer juste avant les tests : toutes les adresses se réveillent ensemble, et l'étape échoue en nommant l'app muette. Détail : [`reveiller/action.yml`](reveiller/action.yml).
+
+```yaml
+      - uses: Christ-Roy/fusion-dependabot/reveiller@main
+        with:
+          adresses: |
+            https://app-a.exemple/sante
+            https://app-b.exemple/api/health
+```

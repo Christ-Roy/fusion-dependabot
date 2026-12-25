@@ -1,8 +1,8 @@
 # Depot public : runner heberge permis. Aucun secret, aucun droit d ecriture.
 name: Essais des actions
 on:
-  push: { paths: ["deployer/**", ".github/workflows/essais.yml"] }
-  pull_request: { paths: ["deployer/**"] }
+  push: { paths: ["deployer/**", "reveiller/**", ".github/workflows/essais.yml"] }
+  pull_request: { paths: ["deployer/**", "reveiller/**"] }
 permissions: { contents: read }
 jobs:
   deployer:
@@ -12,3 +12,4 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { persist-credentials: false }
       - run: bash deployer/essai.sh
+      - run: bash reveiller/essai.sh
