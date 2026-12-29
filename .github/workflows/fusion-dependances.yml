@@ -163,6 +163,11 @@ jobs:
             echo "PR #$pr en retard de $retard commit(s), sans fichier commun avec $defaut : fusion, la CI de $defaut jugera l'ensemble."
           fi
 
+          # Un travail est en cours sur la branche visée : on lui laisse la place. 29/12/2026 : une fusion a relancé la CI de main du Hub
+          # et annulé le test du correctif de connexion, attendu en production. La PR reste ouverte, dependabot-reprise la reprend.
+          actifs=$(gh api "repos/$DEPOT/actions/runs?branch=$defaut&per_page=30" -q '[.workflow_runs[] | select(.status != "completed" and .event != "workflow_run" and .event != "schedule") | .name] | unique | join(", ")')
+          if [ -n "$actifs" ]; then echo "::notice::CI en cours sur $defaut ($actifs) : PR #$pr laissée, elle sera reprise plus tard."; exit 0; fi
+
           gh pr merge "$pr" -R "$DEPOT" --squash --delete-branch --match-head-commit "$SHA_PR"
           sleep 5
           fusion_sha=$(gh api "repos/$DEPOT/commits/$defaut" -q .sha)
